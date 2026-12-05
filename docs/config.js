@@ -8,5 +8,5 @@ window.ILA_CONFIG = {
   // Base URL of the teaching service (the Azure Function in /api), without a trailing
   // slash, for example "https://ila-api.azurewebsites.net/api". Leave empty and
   // saved processes still run; only Teach is unavailable.
-  apiBase: "",
+  apiBase: "https://ila-api-bahubpdjh8abdqdf.australiaeast-01.azurewebsites.net/api",
 };
