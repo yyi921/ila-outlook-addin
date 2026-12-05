@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<!-- Drives the pane in browser test mode: teach (pasted recipe) -> approve -> match -> run.
+     Serve the repo root (python -m http.server) and open /tests/pane.html; the log ends in PASS or FAIL.
+     The pane's own page is not used because office.js waits for a host when it is inside a frame. -->
+<meta charset="utf-8"><title>iLA pane test</title>
+<base href="../docs/">
+<script src="https://appsforoffice.microsoft.com/lib/1/hosted/office.js"></script>
+<link rel="stylesheet" href="taskpane.css">
+<pre id="log"></pre>
+<main style="max-width:380px"><p id="status"></p><p id="banner" hidden></p><div id="view"></div></main>
+<script src="vendor/xlsx.full.min.js"></script><script src="vendor/pdf.min.js"></script>
+<script src="config.js"></script><script src="engine.js"></script><script src="mail.js"></script><script src="mock.js"></script>
+<script>window.ILA_CONFIG.apiBase = "";</script>
+<script src="taskpane.js"></script>
+<script>
+const log = (m) => { document.getElementById("log").textContent += m + "\n"; };
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const recipe = {
+  name: "Stock transfer journal", description: "Builds a journal from a stock transfer sheet.",
+  criteria: { senders: ["warehouse.example"], subjectKeywords: ["stock transfer"], bodyKeywords: [], attachments: [{ ext: "xlsx", nameKeywords: ["stock"] }] },
+  inputs: [{ name: "src", kind: "table", source: "attachment", ext: "xlsx", nameContains: "stock", sheet: "", headerRow: 1, pattern: "" }],
+  fields: [],
+  outputs: [{ filename: "journal.csv", format: "csv", includeHeader: true, headers: ["Date", "Account", "Description", "Debit", "Credit"],
+    lines: [{ rowsFrom: "src", where: "", values: ['date([Date], "DD/MM/YYYY")', '"1310"', '"Transfer " & [Item]', "fixed([Qty] * [Unit Cost], 2)", '""'] }] }],
+  reply: { body: "Journal attached." }, questions: ["Which account should the credit go to?"], notes: "",
+};
+(async () => {
+  try {
+    const w = window, d = () => document, view = () => document.querySelector("main");
+    const until = async (what, test) => { for (let i = 0; i < 100; i++) { try { const v = test(); if (v) return v; } catch (e) {} await sleep(100); } throw new Error("timed out waiting for " + what + "\n" + view().innerText.slice(0, 600)); };
+    const btn = (label) => [...d().querySelectorAll("button")].find((b) => b.textContent.trim() === label);
+    const click = async (label) => (await until("button " + label, () => { const b = btn(label); return b && !b.disabled && b; })).click();
+    const field = (label) => [...d().querySelectorAll("label.field")].find((l) => l.firstChild.textContent.startsWith(label)).querySelector("input,textarea");
+    const setFiles = (input, files) => { const dt = new w.DataTransfer(); files.forEach((f) => dt.items.add(f)); input.files = dt.files; };
+
+    await until("browser test mode", () => /Browser test mode/.test(view().innerText));
+    const ws = w.XLSX.utils.aoa_to_sheet([["Date", "Item", "From", "To", "Qty", "Unit Cost"], [new Date(Date.UTC(2026, 10, 30)), "Widget A", "MAIN", "SHOP", 10, 2.5], [new Date(Date.UTC(2026, 10, 30)), "Widget B", "MAIN", "SHOP", 3, 0.1]], { cellDates: true });
+    const wb = w.XLSX.utils.book_new(); w.XLSX.utils.book_append_sheet(wb, ws, "Transfers");
+    const xlsx = () => new w.File([w.XLSX.write(wb, { type: "array", bookType: "xlsx" })], "stock-transfer.xlsx");
+
+    field("From").value = "sam@warehouse.example"; field("Subject").value = "Stock transfer 30 Nov";
+    setFiles(field("Attachments"), [xlsx()]);
+    await click("Use this email");
+    await until("empty state", () => /not taught iLA a process yet/.test(view().innerText));
+    log("1 home, no processes: ok");
+
+    await click("Teach iLA a new process");
+    await until("teach form", () => d().querySelector("textarea[placeholder^='Recipe']"));
+    d().querySelector("textarea[placeholder^='Recipe']").value = JSON.stringify(recipe);
+    setFiles(d().querySelector("label.field input[type=file]"), [new w.File(["Date,Account,Description,Debit,Credit\r\n"], "journal-template.csv")]);
+    await click("Continue");
+    await until("review", () => /Review the process/i.test(view().innerText));
+    const review = view().innerText;
+    for (const want of ["Read the rows of the stock.xlsx attachment.", "journal.csv", "30/11/2026", "Transfer Widget B", "0.30", "Save journal-template.csv as a control file", "Which account should the credit go to?"])
+      if (!review.includes(want)) throw new Error("review is missing: " + want + "\n" + review);
+    log("2 review shows steps, preview, control-file offer, question: ok");
+
+    await click("Yes");
+    await click("Approve");
+    await until("saved banner", () => /is saved/.test(view().innerText));
+    const card = await until("match card", () => d().querySelector(".card:not(.dim) .pct"));
+    if (card.textContent !== "100% match") throw new Error("expected 100% match, got " + card.textContent);
+    if (d().querySelectorAll(".chip.yes").length !== 3) throw new Error("expected 3 criteria met");
+    log("3 approved, listed as 100% match: ok");
+
+    // An email that only half fits is listed under Other processes, and cannot run without its file.
+    field("From").value = "someone@else.example"; field("Subject").value = "stock transfer"; setFiles(field("Attachments"), [new w.File(["x"], "notes.txt")]);
+    await click("Use this email");
+    await until("other processes", () => /Other processes/i.test(view().innerText) && /This email is missing: stock\.xlsx/.test(view().innerText));
+    if (!btn("Run").disabled) throw new Error("Run should be disabled without the attachment");
+    log("4 partial match (" + d().querySelector(".pct").textContent + ") shown under Other, Run disabled: ok");
+
+    field("From").value = "sam@warehouse.example"; setFiles(field("Attachments"), [xlsx()]);
+    await click("Use this email");
+    await click("Run");
+    await until("result", () => /Done\. A draft reply with journal\.csv is in iLA > Draft/.test(view().innerText));
+    if (!/Transfer Widget A/.test(view().innerText)) throw new Error("result has no preview");
+    log("5 run: draft saved, email filed, result shown: ok");
+    log("PASS");
+  } catch (e) { log("FAIL: " + e.message); }
+  document.title = "done";
+})();
+</script>

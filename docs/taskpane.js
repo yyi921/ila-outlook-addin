@@ -1,326 +1,461 @@
-/* iLA Outlook add-in — reads the open email, turns each DDTA attachment into an
-   AP invoice + DDTA PDF, and emails them one by one to Lightyear. */
+/* iLA task pane (Manual mode).
+   Shows the processes that fit the open email, closest first; runs one on request;
+   and teaches a new process from a demonstration on the open email.
+   The logic lives in engine.js (what a process does) and mail.js (the mailbox). */
 (function () {
 "use strict";
 const CFG = window.ILA_CONFIG || {};
-const D = window.ILADdta;
-const MAX_ATTACH_BYTES = 3 * 1024 * 1024; // Graph sendMail accepts about 3 MB per attachment this way
+const E = window.ILAEngine;
+const GRAPH_SCOPE = "https://graph.microsoft.com/Mail.ReadWrite";
+const API_SCOPE = `api://${CFG.clientId}/access_as_user`;
+const MAX_TEACH_FILE = 10 * 1024 * 1024;   // larger attachments are named but not opened while teaching
+const MAX_TEACH_PDF = 4 * 1024 * 1024;     // scanned PDFs up to this size are shown to the AI as they are
+const MAX_REPAIRS = 2;                     // times a failing recipe is sent back for correction
 
-let summaryText = "";
-let rows = [];        // one per DDTA attachment: { name, getBytes, fields, warnings, el, state }
 let inOutlook = false;
-let busy = false;
+let mail = null;            // ILAMail (Outlook) or ILAMock (browser)
 let pca = null;
+let processes = [];
+let email = null;           // the open email
+let view = "home";          // home | teach | review | busy
+let loadSeq = 0;
+let itemChangedWhileAway = false;
+let teach = null;           // { instruction, files, digest, recipe, preview, error, saveFile: {name: bool} }
 
-Office.onReady((info) => {
+if (window.pdfjsLib) window.pdfjsLib.GlobalWorkerOptions.workerSrc = "vendor/pdf.worker.min.js";
+
+Office.onReady(async (info) => {
   inOutlook = info.host === Office.HostType.Outlook;
-  document.getElementById("copy").addEventListener("click", copySummary);
-  document.getElementById("send").addEventListener("click", sendAll);
-  const testBox = document.getElementById("test");
-  testBox.checked = !!CFG.testMode;
-  testBox.addEventListener("change", () => { rows.forEach((r) => refreshRow(r)); refreshSendButton(); });
-
-  if (!inOutlook) { startTestMode(); return; }
-  loadItem();
-  // Refresh when the user selects another email while the pane is pinned
-  if (Office.context.mailbox.addHandlerAsync) {
-    Office.context.mailbox.addHandlerAsync(Office.EventType.ItemChanged, loadItem);
-  }
+  try {
+    if (!inOutlook) { mail = window.ILAMock.create(); status(""); email = blankEmail(); return renderHome(); }
+    if (!CFG.clientId) return status("iLA is not set up yet: add the Entra client ID to config.js (see README).");
+    if (!Office.context.requirements.isSetSupported("NestedAppAuth", "1.1"))
+      return status("This Outlook version can't sign iLA in. Use Outlook on the web, new Outlook, or a current classic Outlook.");
+    mail = window.ILAMail.create(() => token([GRAPH_SCOPE]));
+    try { await token([GRAPH_SCOPE], true); }
+    catch { return renderConnect(); }
+    await start();
+  } catch (e) { status("iLA could not start: " + (e.message || e)); }
 });
 
-/* ---------- Reading the email ---------- */
-
-function loadItem() {
-  const item = Office.context.mailbox.item;
-  if (!item) { setStatus("Select an email."); return; }
-
-  const from = item.from ? `${item.from.displayName} <${item.from.emailAddress}>` : "—";
-  const received = item.dateTimeCreated ? new Date(item.dateTimeCreated).toLocaleString("en-AU") : "—";
-  const atts = (item.attachments || []).filter((a) => !a.isInline);
-
-  text("from", from);
-  text("subject", item.subject || "(no subject)");
-  text("received", received);
-
-  const ddta = atts.filter((a) => D.isDdtaFile(a.name));
-  const other = atts.filter((a) => !D.isDdtaFile(a.name));
-  setRows(ddta.map((a) => ({ name: a.name, getBytes: () => attachmentBytes(item, a) })));
-  listOther(other);
-
-  item.body.getAsync(Office.CoercionType.Text, (res) => {
-    const body = res.status === Office.AsyncResultStatus.Succeeded ? res.value.trim() : "";
-    text("preview", body.slice(0, 600) + (body.length > 600 ? "…" : ""));
-    summaryText = [
-      `From: ${from}`,
-      `Subject: ${item.subject || ""}`,
-      `Received: ${received}`,
-      `Attachments: ${atts.map((a) => a.name).join(", ") || "none"}`,
-    ].join("\n");
-  });
-
-  document.getElementById("status").hidden = true;
-  document.getElementById("email").hidden = false;
+async function start() {
+  status("Opening your iLA folders…");
+  await mail.ensureFolders();
+  processes = await mail.listProcesses();
+  if (Office.context.mailbox.addHandlerAsync)
+    Office.context.mailbox.addHandlerAsync(Office.EventType.ItemChanged, onItemChanged);
+  await loadItem();
 }
 
-function attachmentBytes(item, att) {
-  return new Promise((resolve, reject) => {
-    if (!item.getAttachmentContentAsync) return reject(new Error("This Outlook version can't read attachment content."));
-    item.getAttachmentContentAsync(att.id, (res) => {
-      if (res.status !== Office.AsyncResultStatus.Succeeded) return reject(new Error(res.error.message));
-      if (res.value.format !== "base64") return reject(new Error("Attachment is not a file."));
-      resolve(base64ToBytes(res.value.content));
-    });
-  });
-}
+/* ---------- Sign-in ---------- */
 
-/* Outside Outlook the page still works on PDFs you pick, so the output can be checked. */
-function startTestMode() {
-  document.getElementById("status").hidden = true;
-  document.getElementById("email").hidden = false;
-  document.getElementById("meta").hidden = true;
-  document.getElementById("testmode").hidden = false;
-  document.getElementById("files").addEventListener("change", (e) => {
-    const files = [...e.target.files];
-    setRows(files.filter((f) => D.isDdtaFile(f.name))
-      .map((f) => ({ name: f.name, getBytes: async () => new Uint8Array(await f.arrayBuffer()) })));
-    listOther(files.filter((f) => !D.isDdtaFile(f.name)));
-  });
-  setRows([]);
-}
-
-/* ---------- DDTA cards ---------- */
-
-function setRows(sources) {
-  rows = sources.map((s) => {
-    const parsed = D.parseDdtaFilename(s.name);
-    return { ...s, fields: { number: parsed.number, date: parsed.date, name: parsed.name,
-      amount: parsed.amount == null ? "" : parsed.amount.toFixed(2) }, warnings: parsed.warnings };
-  });
-  const box = document.getElementById("ddta-list");
-  box.innerHTML = "";
-  text("ddta-count", `(${rows.length})`);
-  document.getElementById("ddta-empty").hidden = rows.length > 0;
-  rows.forEach((r) => box.appendChild(renderRow(r)));
-  refreshSendButton();
-}
-
-function renderRow(r) {
-  const card = el("div", "card");
-  const head = el("label", "card-head");
-  r.check = el("input"); r.check.type = "checkbox";
-  const sentOn = sentDate(r.fields.number);
-  r.check.checked = !sentOn;
-  r.check.addEventListener("change", refreshSendButton);
-  head.append(r.check, el("span", "file", r.name));
-  card.appendChild(head);
-
-  const grid = el("div", "fields");
-  [["number", "DDTA no."], ["date", "Date"], ["name", "Patron"], ["amount", "Amount $"]].forEach(([key, label]) => {
-    const input = el("input"); input.value = r.fields[key];
-    if (key === "amount") input.inputMode = "decimal";
-    input.addEventListener("input", () => { r.fields[key] = input.value.trim(); r.done = false; refreshRow(r); refreshSendButton(); });
-    const wrap = el("label", key === "name" ? "wide" : "", label);
-    wrap.appendChild(input);
-    grid.appendChild(wrap);
-  });
-  card.appendChild(grid);
-
-  r.note = el("p", "note");
-  card.appendChild(r.note);
-  const dl = el("button", "link", "Download PDF");
-  dl.type = "button";
-  dl.addEventListener("click", () => downloadRow(r));
-  card.appendChild(dl);
-
-  r.sentOn = sentOn;
-  refreshRow(r);
-  return card;
-}
-
-function rowFields(r) {
-  return { ...r.fields, amount: parseFloat(String(r.fields.amount).replace(/[$,\s]/g, "")) };
-}
-
-function refreshRow(r, message, kind) {
-  const errs = D.validateFields(rowFields(r));
-  r.valid = errs.length === 0;
-  let msg = message, cls = kind || "";
-  if (!msg && errs.length) { msg = "Check: " + errs.join(", "); cls = "bad"; }
-  else if (!msg && r.warnings.length) { msg = r.warnings.join(" "); cls = "warn"; }
-  else if (!msg && r.sentOn) { msg = `Already sent ${r.sentOn}. Tick to send again.`; cls = "warn"; }
-  else if (!msg) { msg = `${D.description(rowFields(r))} · ${D.formatMoney(rowFields(r).amount)}`; }
-  r.note.textContent = msg;
-  r.note.className = "note " + cls;
-}
-
-async function buildRow(r) {
-  const f = rowFields(r);
-  const raw = await r.getBytes();
-  return { f, bytes: await D.buildCombinedPdf(f, raw), filename: D.outputFilename(f) };
-}
-
-async function downloadRow(r) {
-  try {
-    refreshRow(r, "Building PDF…");
-    const { bytes, filename } = await buildRow(r);
-    const a = el("a");
-    a.href = URL.createObjectURL(new Blob([bytes], { type: "application/pdf" }));
-    a.download = filename;
-    document.body.appendChild(a); a.click(); a.remove();
-    setTimeout(() => URL.revokeObjectURL(a.href), 60000);
-    refreshRow(r);
-  } catch (e) { refreshRow(r, e.message, "bad"); }
-}
-
-/* ---------- Sending to Lightyear ---------- */
-
-/* In test mode the email goes to the signed-in user's own inbox. */
-function isTest() { return document.getElementById("test").checked; }
-function myAddress() {
-  try { return Office.context.mailbox.userProfile.emailAddress || ""; } catch { return ""; }
-}
-function recipient() { return isTest() ? myAddress() : CFG.lightyearEmail; }
-
-function sendBlocker() {
-  if (!inOutlook) return "Open the add-in from Outlook to send. Here you can only download.";
-  if (!recipient()) return isTest() ? "Can't read your email address for the test send." : "Set lightyearEmail in config.js.";
-  if (!CFG.clientId) return "Sending is not set up yet: add the Entra client ID to config.js (see README). You can still download each PDF.";
-  if (!Office.context.requirements.isSetSupported("NestedAppAuth", "1.1"))
-    return "This Outlook version can't sign the add-in in. Use Outlook on the web or the new Outlook.";
-  return "";
-}
-
-function refreshSendButton() {
-  const btn = document.getElementById("send");
-  const picked = rows.filter((r) => r.check.checked && !r.done);
-  const blocker = sendBlocker();
-  const target = isTest() ? "me (test)" : "Lightyear";
-  btn.textContent = picked.length ? `Send ${picked.length} to ${target}` : `Send to ${target}`;
-  text("ly-address", recipient() || (isTest() ? "your own inbox" : "(not set)"));
-  btn.disabled = busy || !!blocker || !picked.length || picked.some((r) => !r.valid);
-  text("send-note", rows.length ? blocker : "");
-}
-
-async function sendAll() {
-  const picked = rows.filter((r) => r.check.checked && !r.done && r.valid);
-  if (!picked.length || busy) return;
-  busy = true; refreshSendButton();
-  let ok = 0;
-  const test = isTest(), to = recipient();   // fixed for the whole batch
-  try {
-    const token = await getToken();
-    for (const r of picked) {            // one email per DDTA, in order
-      try {
-        refreshRow(r, "Building PDF…");
-        const { f, bytes, filename } = await buildRow(r);
-        if (bytes.length > MAX_ATTACH_BYTES) throw new Error("PDF is over 3 MB. Download it and email it by hand.");
-        refreshRow(r, "Sending…");
-        await sendMail(token, to, (test ? "[TEST] " : "") + D.description(f), filename, bytes);
-        if (test) {                        // a test doesn't count as sent to Lightyear
-          refreshRow(r, `Test sent to ${to}. Not sent to Lightyear yet.`, "good");
-        } else {
-          markSent(f.number);
-          r.done = true; r.sentOn = sentDate(f.number); r.check.checked = false;
-          refreshRow(r, `Sent to ${to}`, "good");
-        }
-        ok++;
-      } catch (e) { refreshRow(r, "Not sent: " + e.message, "bad"); }
-    }
-    toast(`${ok} of ${picked.length} sent.`);
-  } catch (e) {
-    toast("Could not sign in: " + (e.message || e));
-  } finally {
-    busy = false; refreshSendButton();
-  }
-}
-
-async function getToken() {
+async function token(scopes, silentOnly) {
   if (!pca) {
     pca = await msal.createNestablePublicClientApplication({
       auth: { clientId: CFG.clientId, authority: "https://login.microsoftonline.com/common" },
     });
   }
-  const request = { scopes: ["https://graph.microsoft.com/Mail.Send"] };
-  try { return (await pca.acquireTokenSilent(request)).accessToken; }
-  catch { return (await pca.acquireTokenPopup(request)).accessToken; }
-}
-
-async function sendMail(token, to, subject, filename, bytes) {
-  const res = await fetch("https://graph.microsoft.com/v1.0/me/sendMail", {
-    method: "POST",
-    headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
-    body: JSON.stringify({
-      message: {
-        subject,
-        body: { contentType: "Text", content: `${subject}\n\nSent by iLA.` },
-        toRecipients: [{ emailAddress: { address: to } }],
-        attachments: [{
-          "@odata.type": "#microsoft.graph.fileAttachment",
-          name: filename, contentType: "application/pdf", contentBytes: bytesToBase64(bytes),
-        }],
-      },
-      saveToSentItems: true,
-    }),
-  });
-  if (!res.ok) {
-    let detail = "";
-    try { detail = (await res.json()).error.message; } catch { /* no JSON body */ }
-    throw new Error(detail || `Mail service returned ${res.status}`);
+  try { return (await pca.acquireTokenSilent({ scopes })).accessToken; }
+  catch (e) {
+    if (silentOnly) throw e;
+    return (await pca.acquireTokenPopup({ scopes })).accessToken;
   }
 }
 
-/* Remember what this browser has sent, so a second click doesn't create a duplicate bill. */
-function sentDate(number) {
-  try { return number ? localStorage.getItem("ila.sent.DDTA" + number) || "" : ""; } catch { return ""; }
+function renderConnect() {
+  status("");
+  const box = clear();
+  box.append(
+    el("p", "", "iLA works inside an iLA folder in your mailbox. It reads the email you open, saves draft replies and files the email. It never sends email."),
+    button("Connect iLA to my mailbox", "primary", async (b) => {
+      b.disabled = true;
+      try { await token([GRAPH_SCOPE]); await start(); }
+      catch (e) { b.disabled = false; status("Could not connect: " + (e.message || e)); }
+    }),
+  );
 }
-function markSent(number) {
-  try { localStorage.setItem("ila.sent.DDTA" + number, new Date().toLocaleDateString("en-AU")); } catch { /* storage blocked */ }
+
+/* ---------- The open email ---------- */
+
+function onItemChanged() {
+  if (view === "home") { banner(""); loadItem(); }
+  else itemChangedWhileAway = true;      // don't pull the email out from under Teach or Run
+}
+
+async function loadItem() {
+  const seq = ++loadSeq;
+  const item = Office.context.mailbox.item;
+  if (!item || !item.itemId) { email = null; status(""); return renderHome(); }
+  status("Reading email…");
+  try {
+    const id = Office.context.mailbox.convertToRestId(item.itemId, Office.MailboxEnums.RestVersion.v2_0);
+    const loaded = await mail.getEmail(id);
+    if (seq !== loadSeq) return;         // the user has moved on to another email
+    email = loaded; status(""); renderHome();
+  } catch (e) {
+    if (seq !== loadSeq) return;
+    email = null; renderHome(); status("Could not read this email: " + (e.message || e));
+  }
+}
+
+function blankEmail() {
+  return { id: "browser", subject: "", from: { name: "", address: "" }, received: new Date().toISOString(), bodyText: "", attachments: [], processed: null };
+}
+
+async function goHome(message) {
+  view = "home"; teach = null;
+  banner(message || "");
+  if (inOutlook && itemChangedWhileAway) { itemChangedWhileAway = false; return loadItem(); }
+  renderHome();
+}
+
+/* ---------- Home: matching processes ---------- */
+
+function renderHome() {
+  view = "home";
+  const box = clear();
+  if (!inOutlook) box.append(browserEmailForm());
+  if (!email) { box.append(el("p", "muted", "Select an email to see the processes that fit it.")); return; }
+
+  if (inOutlook) {
+    const meta = el("dl");
+    [["From", email.from.name ? `${email.from.name} <${email.from.address}>` : email.from.address || "—"],
+     ["Subject", email.subject || "(no subject)"],
+     ["Files", email.attachments.map((a) => a.name).join(", ") || "none"]].forEach(([k, v]) => meta.append(el("dt", "", k), el("dd", "", v)));
+    box.append(meta);
+  }
+  if (email.processed) {
+    box.append(el("p", "note warn", `iLA already processed this email with "${email.processed.name}" on ${new Date(email.processed.at).toLocaleDateString("en-AU")}.`));
+  }
+
+  const ranked = E.rank(processes, email);
+  const matches = ranked.filter((r) => r.match.isMatch), others = ranked.filter((r) => !r.match.isMatch);
+
+  box.append(el("h2", "", matches.length ? "Matching processes" : "No matching process"));
+  if (!matches.length) box.append(el("p", "muted", processes.length ? "None of your processes fits this email closely." : "You have not taught iLA a process yet. Open an email of the kind you want handled and teach iLA what to do with it."));
+  matches.forEach((r) => box.append(processCard(r, true)));
+
+  box.append(el("div", "actions", null, [button("Teach iLA a new process", matches.length ? "" : "primary", () => renderTeach())]));
+
+  if (others.length) {
+    box.append(el("h2", "", "Other processes"));
+    others.forEach((r) => box.append(processCard(r, false)));
+  }
+}
+
+function processCard(r, isMatch) {
+  const p = r.process, m = r.match;
+  const card = el("div", "card" + (isMatch ? "" : " dim"));
+  card.append(el("div", "card-head", null, [el("strong", "", p.recipe.name), el("span", "pct", Math.round(m.score * 100) + "% match")]));
+  if (p.recipe.description) card.append(el("p", "small muted", p.recipe.description));
+  const chips = el("div", "chips");
+  m.parts.forEach((part) => {
+    const cls = part.score === 1 ? "yes" : part.score === 0 ? "no" : "part";
+    const chip = el("span", "chip " + cls, (part.score === 1 ? "✓ " : part.score === 0 ? "✗ " : "~ ") + part.label);
+    chip.title = (part.hit.length ? "Found: " + part.hit.join(", ") : "") + (part.hit.length && part.missed.length ? "\n" : "") + (part.missed.length ? "Not found: " + part.missed.join(", ") : "");
+    chips.append(chip);
+  });
+  card.append(chips);
+
+  const note = el("p", "note");
+  const run = button(email.processed ? "Run again" : "Run", isMatch ? "primary" : "", () => runProcess(p, note, run));
+  if (!m.runnable) { run.disabled = true; note.textContent = "This email is missing: " + m.missing.join(", "); note.className = "note warn"; }
+  const row = el("div", "actions tight", null, [run]);
+  const del = button("Delete", "link", () => {
+    row.replaceChildren(
+      el("span", "small", "Delete this process?"),
+      button("Yes, delete", "link danger", async () => {
+        try { await mail.deleteProcess(p.id); processes = processes.filter((x) => x.id !== p.id); renderHome(); }
+        catch (e) { note.textContent = "Could not delete: " + e.message; note.className = "note bad"; }
+      }),
+      button("Keep", "link", () => renderHome()),
+    );
+  });
+  row.append(del);
+  card.append(row, note);
+  return card;
+}
+
+/* ---------- Run ---------- */
+
+async function runProcess(p, note, btn) {
+  if (view !== "home") return;
+  view = "busy"; btn.disabled = true; banner("");
+  const say = (t, cls) => { note.textContent = t; note.className = "note " + (cls || ""); };
+  let stage = "build";
+  try {
+    say("Building the file…");
+    const result = await E.run(p.recipe, email, { controlFiles: p.controlFiles });
+    stage = "draft";
+    say("Saving the draft reply…");
+    await mail.createDraftReply(email.id, result.replyBody, result.outputs);
+    stage = "file";
+    say("Filing the email…");
+    await mail.fileEmail(email.id, { processId: p.recipe.id, name: p.recipe.name, at: new Date().toISOString(), mode: "manual" });
+    renderResult(p, result);
+  } catch (e) {
+    view = "home"; btn.disabled = false;
+    const where = stage === "build" ? "Nothing was saved or moved. " : stage === "draft" ? "The email was not moved. " : "The draft reply is in iLA > Draft, but the email could not be moved to iLA > Filed. ";
+    say(where + (e.message || e), "bad");
+  }
+}
+
+function renderResult(p, result) {
+  view = "busy";
+  const box = clear();
+  const names = result.outputs.map((o) => o.filename).join(", ");
+  box.append(el("p", "note good", `Done. A draft reply with ${names} is in iLA > Draft (not sent), and the email is in iLA > Filed.`));
+  result.warnings.forEach((w) => box.append(el("p", "note warn", w)));
+  result.outputs.forEach((o) => box.append(outputPreview(o)));
+  box.append(el("div", "actions", null, [button("Back", "primary", () => { itemChangedWhileAway = true; goHome(); })]));
+}
+
+function outputPreview(o) {
+  const wrap = el("div", "output");
+  const head = el("div", "card-head", null, [el("strong", "", o.filename), el("span", "muted small", `${o.rows.length} line${o.rows.length === 1 ? "" : "s"}`)]);
+  const scroller = el("div", "table-scroll");
+  const table = el("table");
+  table.append(el("tr", "", null, o.headers.map((h) => el("th", "", h))));
+  o.rows.slice(0, 8).forEach((r) => table.append(el("tr", "", null, r.map((c) => el("td", "", c)))));
+  scroller.append(table);
+  wrap.append(head, scroller);
+  if (o.rows.length > 8) wrap.append(el("p", "small muted", `First 8 of ${o.rows.length} lines shown.`));
+  wrap.append(button("Download " + o.filename, "link", () => download(o.filename, o.bytes, o.mime)));
+  return wrap;
+}
+
+/* ---------- Teach ---------- */
+
+function renderTeach() {
+  if (!email) return;
+  view = "teach"; banner("");
+  teach = { instruction: "", files: [], saveFile: {}, recipe: null, preview: null, error: "", editId: null };
+  const box = clear();
+  box.append(el("h2", "", "Teach iLA"));
+  box.append(el("p", "muted", `Using this email as the example${email.subject ? ` ("${email.subject}")` : ""}. Tell iLA what you do with emails like it.`));
+  const ta = el("textarea"); ta.rows = 4; ta.placeholder = "For example: Create a journal from this stock transfer using this template";
+  const files = el("input"); files.type = "file"; files.multiple = true;
+  const note = el("p", "note");
+  box.append(ta, el("label", "field", "Template or reference file (optional)", [files]), note);
+  if (!CFG.apiBase) note.textContent = inOutlook ? "Teaching is not set up yet: add apiBase to config.js (see README)." : "No teaching service is set (apiBase in config.js). Paste a recipe below to try the rest of the flow.";
+  note.className = "note warn";
+  let paste = null;
+  if (!CFG.apiBase && !inOutlook) { paste = el("textarea"); paste.rows = 5; paste.placeholder = "Recipe JSON (browser testing only)"; box.append(paste); }
+
+  const go = button("Continue", "primary", async () => {
+    teach.instruction = ta.value.trim();
+    if (!teach.instruction && !paste) { note.textContent = "Tell iLA what to do with this email."; note.className = "note bad"; return; }
+    go.disabled = true;
+    try {
+      teach.files = await Promise.all([...files.files].map(async (f) => ({ name: f.name, bytes: new Uint8Array(await f.arrayBuffer()) })));
+      if (paste) { teach.recipe = finishRecipe(JSON.parse(paste.value)); await tryRecipe(); return renderReview(); }
+      await teachRound({}, (t) => { note.textContent = t; note.className = "note"; });
+      renderReview();
+    } catch (e) { go.disabled = false; note.textContent = e.message || String(e); note.className = "note bad"; }
+  });
+  go.disabled = !CFG.apiBase && inOutlook;
+  box.append(el("div", "actions", null, [go, button("Cancel", "", () => goHome())]));
+}
+
+/* The cut-down view of the email and files that the teaching service sees. */
+async function buildDigest() {
+  const pdfs = [], attachments = [], controlFiles = [];
+  const look = async (name, size, getBytes, into) => {
+    if (size > MAX_TEACH_FILE) { into.push({ name, size, note: "too large to open while teaching" }); return; }
+    const bytes = await getBytes();
+    const d = await E.digestFile(name, bytes);
+    if (d.ext === "pdf" && d.hasText === false && bytes.length <= MAX_TEACH_PDF && pdfs.length < 3) {
+      pdfs.push({ name, data: window.ILAMail.bytesToB64(bytes) });
+      d.note = "no readable text (a scan); the file itself is attached for you to look at";
+    }
+    into.push(d);
+  };
+  for (const a of email.attachments) await look(a.name, a.size || 0, a.getBytes, attachments);
+  for (const f of teach.files) await look(f.name, f.bytes.length, async () => f.bytes, controlFiles);
+  return {
+    email: { from: email.from, subject: email.subject, received: email.received, body: email.bodyText.slice(0, 6000) },
+    attachments, controlFiles, pdfs,
+  };
+}
+
+async function callTeach(extra) {
+  const headers = { "Content-Type": "application/json" };
+  if (inOutlook) headers.Authorization = "Bearer " + (await token([API_SCOPE]));
+  const res = await fetch(CFG.apiBase.replace(/\/$/, "") + "/teach", {
+    method: "POST", headers, body: JSON.stringify(Object.assign({ instruction: teach.instruction }, teach.digest, extra)),
+  });
+  let data = null;
+  try { data = await res.json(); } catch { /* not JSON */ }
+  if (!res.ok || !data || !data.recipe) throw new Error((data && data.error) || `The teaching service returned ${res.status}.`);
+  return data.recipe;
+}
+
+/* Fields iLA sets itself, whatever the teaching service returned. */
+function finishRecipe(r) {
+  const prev = teach.recipe || {};
+  return Object.assign({}, r, { schema: E.SCHEMA, id: prev.id || newId(), mode: "manual", createdAt: prev.createdAt || new Date().toISOString() });
+}
+
+/* Runs the recipe on the example email. The result is the preview the user approves. */
+async function tryRecipe() {
+  teach.preview = null; teach.error = "";
+  const errs = E.validate(teach.recipe);
+  if (errs.length) { teach.error = errs.join(" "); return; }
+  try { teach.preview = await E.run(teach.recipe, email, { controlFiles: teach.files }); }
+  catch (e) { teach.error = e.message || String(e); }
+}
+
+/* One request to the teaching service, then up to MAX_REPAIRS corrections if the result doesn't run. */
+async function teachRound(extra, say) {
+  say("Reading the email and files…");
+  if (!teach.digest) teach.digest = await buildDigest();
+  say("iLA is working out the steps. This can take a minute…");
+  teach.recipe = finishRecipe(await callTeach(extra));
+  await tryRecipe();
+  for (let i = 0; teach.error && i < MAX_REPAIRS; i++) {
+    say("Checking the result against this email…");
+    teach.recipe = finishRecipe(await callTeach({ previous: stripMeta(teach.recipe), error: teach.error }));
+    await tryRecipe();
+  }
+}
+function stripMeta(r) { const c = Object.assign({}, r); ["schema", "id", "mode", "createdAt"].forEach((k) => delete c[k]); return c; }
+
+/* ---------- Review and approve ---------- */
+
+function renderReview() {
+  view = "review";
+  const r = teach.recipe, box = clear();
+  const d = E.describe(r);
+  box.append(el("h2", "", "Review the process"));
+
+  const name = el("input"); name.value = r.name || "";
+  box.append(el("label", "field", "Name", [name]));
+
+  box.append(el("h3", "", "iLA will offer it on emails where"));
+  const c = r.criteria;
+  const senders = csvInput(c.senders), subject = csvInput(c.subjectKeywords), body = csvInput(c.bodyKeywords);
+  box.append(el("label", "field", "Sender is (address or domain)", [senders]),
+             el("label", "field", "Subject contains", [subject]),
+             el("label", "field", "Body contains", [body]));
+  const attRules = d.criteria.filter((x) => x.startsWith("Has "));
+  if (attRules.length) box.append(el("ul", "plain", null, attRules.map((x) => el("li", "", x))));
+  box.append(el("p", "small muted", "Separate several with commas. The more of these an email meets, the higher the process is listed."));
+
+  box.append(el("h3", "", "Steps"));
+  box.append(el("ol", "", null, d.steps.map((s) => el("li", "", s))));
+  if (r.notes) box.append(el("p", "note warn", r.notes));
+
+  box.append(el("h3", "", "Result on this email"));
+  if (teach.preview) {
+    teach.preview.warnings.forEach((w) => box.append(el("p", "note warn", w)));
+    teach.preview.outputs.forEach((o) => box.append(outputPreview(o)));
+    if (teach.preview.replyBody) box.append(el("p", "small muted", "Draft reply text: " + teach.preview.replyBody));
+  } else {
+    box.append(el("p", "note bad", "iLA could not produce the file from this email: " + teach.error));
+  }
+
+  teach.files.forEach((f) => {
+    if (!(f.name in teach.saveFile)) teach.saveFile[f.name] = null;
+    const line = el("div", "offer");
+    const paint = () => {
+      const v = teach.saveFile[f.name];
+      line.replaceChildren(
+        el("span", "", v === null ? `Save ${f.name} as a control file with this process?` : v ? `${f.name} will be saved with this process.` : `${f.name} will not be saved.`),
+        button("Yes", "link" + (v === true ? " on" : ""), () => { teach.saveFile[f.name] = true; paint(); }),
+        button("No", "link" + (v === false ? " on" : ""), () => { teach.saveFile[f.name] = false; paint(); }),
+      );
+    };
+    paint(); box.append(line);
+  });
+
+  const answers = [];
+  const questions = (r.questions || []).filter(Boolean);
+  if (questions.length) box.append(el("h3", "", "Questions from iLA"));
+  questions.forEach((q) => { const i = el("input"); answers.push({ question: q, input: i }); box.append(el("label", "field", q, [i])); });
+  const change = el("textarea"); change.rows = 2; change.placeholder = "Anything to change? For example: put the amount in the Credit column";
+  const note = el("p", "note");
+  box.append(change, note);
+
+  const readCriteria = () => { r.name = name.value.trim(); c.senders = csvRead(senders); c.subjectKeywords = csvRead(subject); c.bodyKeywords = csvRead(body); };
+  const update = button("Update", "", async () => {
+    const given = answers.filter((a) => a.input.value.trim()).map((a) => ({ question: a.question, answer: a.input.value.trim() }));
+    if (!given.length && !change.value.trim()) { note.textContent = "Answer a question or describe a change first."; note.className = "note warn"; return; }
+    readCriteria(); update.disabled = approve.disabled = true;
+    try {
+      await teachRound({ previous: stripMeta(r), answers: given, change: change.value.trim() }, (t) => { note.textContent = t; note.className = "note"; });
+      renderReview();
+    } catch (e) { update.disabled = false; approve.disabled = !teach.preview; note.textContent = e.message || String(e); note.className = "note bad"; }
+  });
+  update.disabled = !CFG.apiBase;
+  const approve = button("Approve", "primary", async () => {
+    readCriteria();
+    const errs = E.validate(r);
+    if (errs.length) { note.textContent = errs[0]; note.className = "note bad"; return; }
+    const keep = teach.files.filter((f) => teach.saveFile[f.name] === true);
+    const needed = (r.inputs || []).filter((i) => i.source === "control").map((i) => i.nameContains);
+    const lost = needed.filter((n) => !keep.some((f) => f.name.toLowerCase().includes(String(n).toLowerCase())));
+    if (lost.length) { note.textContent = `This process reads ${lost.join(", ")} each time it runs, so that file has to be saved with it. Choose Yes above.`; note.className = "note bad"; return; }
+    approve.disabled = update.disabled = true;
+    try {
+      const saved = await mail.saveProcess(Object.assign({}, r, { questions: [] }), keep, teach.editId);
+      processes = processes.filter((x) => x.id !== teach.editId).concat([saved]);
+      goHome(`"${r.name}" is saved. iLA will offer it on emails that fit.`);
+    } catch (e) { approve.disabled = false; update.disabled = !CFG.apiBase; note.textContent = "Could not save: " + (e.message || e); note.className = "note bad"; }
+  });
+  approve.disabled = !teach.preview;
+  box.append(el("div", "actions", null, [approve, update, button("Cancel", "", () => goHome())]));
+}
+
+/* ---------- Browser testing (not Outlook) ---------- */
+
+function browserEmailForm() {
+  const wrap = el("div", "card");
+  wrap.append(el("p", "small muted", "Browser test mode: there is no mailbox here. Describe an email and pick its attachments. Nothing is sent or saved."));
+  const from = el("input"); from.value = email.from.address; from.placeholder = "sender@example.com";
+  const subject = el("input"); subject.value = email.subject;
+  const body = el("textarea"); body.rows = 2; body.value = email.bodyText;
+  const files = el("input"); files.type = "file"; files.multiple = true;
+  wrap.append(el("label", "field", "From", [from]), el("label", "field", "Subject", [subject]), el("label", "field", "Body", [body]),
+              el("label", "field", `Attachments${email.attachments.length ? " (" + email.attachments.map((a) => a.name).join(", ") + ")" : ""}`, [files]));
+  wrap.append(button("Use this email", "", async () => {
+    const picked = await Promise.all([...files.files].map(async (f) => {
+      const bytes = new Uint8Array(await f.arrayBuffer());
+      return { name: f.name, size: bytes.length, getBytes: async () => bytes };
+    }));
+    email = Object.assign(blankEmail(), { from: { name: "", address: from.value.trim() }, subject: subject.value.trim(), bodyText: body.value.trim(),
+      attachments: picked.length ? picked : email.attachments });
+    renderHome();
+  }));
+  return wrap;
 }
 
 /* ---------- Small helpers ---------- */
 
-function listOther(atts) {
-  const ul = document.getElementById("attachments");
-  ul.innerHTML = "";
-  text("att-count", `(${atts.length})`);
-  if (!atts.length) ul.innerHTML = '<li class="muted">None</li>';
-  atts.forEach((a) => {
-    const li = el("li", "", a.name);
-    li.appendChild(el("small", "", formatBytes(a.size)));
-    ul.appendChild(li);
-  });
-}
+function csvInput(values) { const i = el("input"); i.value = (values || []).join(", "); return i; }
+function csvRead(input) { return input.value.split(",").map((s) => s.trim()).filter(Boolean); }
+function newId() { return (crypto.randomUUID && crypto.randomUUID()) || "p" + Date.now() + Math.random().toString(16).slice(2); }
 
-async function copySummary() {
-  try {
-    await navigator.clipboard.writeText(summaryText);
-    toast("Copied.");
-  } catch {
-    toast("Clipboard blocked here — select the text manually.");
-  }
+function download(filename, bytes, mime) {
+  const a = el("a");
+  a.href = URL.createObjectURL(new Blob([bytes], { type: mime }));
+  a.download = filename;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 60000);
 }
-
-function base64ToBytes(b64) {
-  const bin = atob(b64), out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
-}
-function bytesToBase64(bytes) {
-  let bin = "";
-  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
-  return btoa(bin);
-}
-function el(tag, cls, txt) {
+function el(tag, cls, txt, kids) {
   const e = document.createElement(tag);
   if (cls) e.className = cls;
   if (txt != null) e.textContent = txt;
+  if (kids) e.append(...kids);
   return e;
 }
-function text(id, v) { document.getElementById(id).textContent = v; }
-function setStatus(msg) { text("status", msg); }
-function toast(msg) { text("toast", msg); setTimeout(() => text("toast", ""), 6000); }
-function formatBytes(n) {
-  if (!n && n !== 0) return "";
-  return n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(0)} KB` : `${(n / 1048576).toFixed(1)} MB`;
+function button(label, cls, onClick) {
+  const b = el("button", cls, label);
+  b.type = "button";
+  b.addEventListener("click", () => onClick(b));
+  return b;
 }
+function clear() { const v = document.getElementById("view"); v.replaceChildren(); return v; }
+function status(msg) { const s = document.getElementById("status"); s.textContent = msg; s.hidden = !msg; }
+function banner(msg) { const b = document.getElementById("banner"); b.textContent = msg; b.hidden = !msg; }
 })();

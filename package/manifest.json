@@ -2,14 +2,14 @@
   "$schema": "https://developer.microsoft.com/json-schemas/teams/v1.17/MicrosoftTeams.schema.json",
   "manifestVersion": "1.17",
   "id": "46698586-e643-462a-95a0-5af6ff73ceca",
-  "version": "1.0.2",
+  "version": "1.1.0",
   "name": {
     "short": "iLA",
     "full": "iLA - iLoveAccounting for Outlook"
   },
   "description": {
-    "short": "Turn emailed DDTAs into Lightyear bills.",
-    "full": "iLA reads the open email, builds an AP invoice for each attached DDTA, joins it to the DDTA scan and emails each one to Lightyear."
+    "short": "Teach iLA an email task once, then run it.",
+    "full": "Show iLA what you do with an email and its attachment once. iLA saves the steps as a process, offers it on emails that fit, and on Run builds the file, saves a draft reply and files the email. iLA never sends email."
   },
   "developer": {
     "name": "AFIS Consultancy Pty Ltd",
@@ -127,7 +127,7 @@
                       ],
                       "supertip": {
                         "title": "Open iLA",
-                        "description": "Send the DDTAs attached to this email to Lightyear."
+                        "description": "See the processes that fit this email, or teach iLA a new one."
                       },
                       "actionId": "TaskPaneRuntimeShow"
                     }
