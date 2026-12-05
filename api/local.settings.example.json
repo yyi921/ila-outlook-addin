@@ -1,0 +1,11 @@
+{
+  "IsEncrypted": false,
+  "Values": {
+    "FUNCTIONS_WORKER_RUNTIME": "node",
+    "AzureWebJobsStorage": "",
+    "ANTHROPIC_API_KEY": "",
+    "ILA_CLIENT_ID": "22e933ba-182d-467f-a318-8f1ac9d5a222",
+    "ILA_ALLOW_ANONYMOUS": "1"
+  },
+  "Host": { "CORS": "*" }
+}

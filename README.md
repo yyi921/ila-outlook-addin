@@ -1,74 +1,88 @@
-# iLA for Outlook (test add-in)
+# iLA for Outlook
 
-A task pane that opens beside an email in Outlook. For every DDTA PDF attached to the email it builds an AP purchase invoice page, puts it in front of the DDTA scan, and emails each combined PDF on its own to Lightyear.
+A task pane that opens beside an email in Outlook. The user teaches iLA a task once by showing it on an email; iLA saves the steps as a process, offers that process on later emails that fit, and on **Run** builds the output file (CSV, XLSX or XLS), saves a draft reply with the file attached and files the email. iLA never sends email.
+
+This is Phase A (Manual mode). Phase B (Automatic mode) will run approved processes without the pane open; the code is laid out so that it reuses `engine.js` and `mail.js` unchanged.
 
 ```
 docs/              the web files Outlook loads (host these over HTTPS)
-  config.js        Lightyear address and the Entra client ID
-  ddta.js          reads the DDTA file name, draws the invoice, joins the PDFs
-  taskpane.*       the pane: review, download, send
-  vendor/          pdf-lib 1.17.1 and @azure/msal-browser 3.30.0
+  config.js        Entra client ID and the address of the teaching service
+  engine.js        what a process is: matching, reading files, formulas, building output
+  mail.js          everything iLA does to the mailbox, through Microsoft Graph
+  taskpane.*       the pane: matching processes, Teach, Review, Run
+  mock.js          stand-in mailbox for trying the pane in a browser
+  ddta.js          the earlier DDTA-to-Lightyear function, kept but not loaded
+  vendor/          SheetJS 0.20.3, pdf.js 3.11.174, MSAL 3.30.0, pdf-lib 1.17.1
+api/               the teaching service (one Azure Function). Stores nothing.
 package/           manifest.json + color.png + outline.png
 build.py           regenerates the manifest for a base URL and zips it to dist/
+tests/             engine tests and a scripted run of the pane
 data/              sample DDTAs and invoice templates (git-ignored: real patron bank details)
 ```
 
-## How the DDTA function works
+## How it works
 
-1. Attachments named like `DDTA 1234 - 260105 CITIZEN Jane $2,500 DDTA#1234.pdf` are picked up. The DDTA number, date (YYMMDD), patron and amount come from the file name, because the scans have no readable text. Each value can be corrected in the pane before sending.
-2. The invoice page copies the Sage Intacct print in `data/DDTA invoice template.pdf`: supplier `SV0753--Gaming wins`, invoice and reference number `DDTA1234`, description `DDTA1234 - Jane Citizen`, the amount on `1054--Cash on Hand - Main Bank/Safe`, and $0.00 on `1080--GST Input Tax`, location `10--Breakwater Island Trust`. All three dates are the DDTA date. These constants are `DDTA_PROFILE` in `docs/ddta.js`.
-3. **Send to Lightyear** sends one email per ticked DDTA from the signed-in user's mailbox to the address in `config.js`. The subject is the description and the attachment is `DDTA1234 - Jane Citizen.pdf`. A copy lands in Sent Items.
-4. While **Test: send to me, not Lightyear** is ticked, the email goes to the signed-in user's own inbox with `[TEST]` in the subject. The box starts ticked while `testMode` is `true` in `config.js`; set it to `false` once testing is done.
-5. A DDTA already sent to Lightyear from this browser is unticked and marked "Already sent", so a second click does not create a duplicate bill.
+**Storage.** iLA has no database. On first use it creates a mailbox folder `iLA` with `Input`, `Draft`, `Sent` (`Sent by User`, `Sent by iLA`) and `Filed`, plus a hidden folder `Processes`. Each approved process is one item in `Processes`: `process.json` and any control files (a template, an account mapping) as attachments.
 
-To check the output without Outlook, serve `docs/` locally (`python -m http.server` inside `docs/`), open `taskpane.html` and pick DDTA PDFs. That mode only downloads.
+**Teach.** The pane sends the user's instruction and a cut-down view of the open email to the teaching service: sender, subject, the first 6,000 characters of the body, the first 30 rows of each sheet and the first 8,000 characters of each PDF's text. A scanned PDF with no text is sent as the file itself (up to 4 MB). Claude returns a recipe. The pane runs the recipe on the open email straight away, so the preview the user approves is the real output; if the run fails, the error is sent back for up to two corrections.
 
-## Let the add-in send email (one-off, about 5 minutes)
+**Run.** No AI is involved. `engine.js` runs the saved recipe in the browser, so the same input always gives the same file. The order is: build the file, save the draft reply in `iLA > Draft`, stamp the email as processed, move it to `iLA > Filed`. A failure at any step says what was and was not done.
 
-Until this is done the pane builds and downloads PDFs but the Send button stays off.
+**Matching.** Each process has rules for sender, subject words, body words and attachments. The rules that are present are scored (weights: sender 30, subject 30, attachments 25, body 15) and processes are listed from the closest match down. 50% or more counts as a match; the rest appear under *Other processes*. Run is disabled when the email lacks a file the process reads. The rules can be edited on the review screen before approval.
 
-1. entra.microsoft.com → App registrations → New registration. Name: `iLA Outlook`. Supported accounts: *Accounts in any organizational directory* (so users in other tenants can use it).
-2. Redirect URI: platform *Single-page application*, value `brk-multihub://yyi921.github.io` (the host only; use `brk-multihub://ila.works` after the move).
-3. API permissions → Add → Microsoft Graph → Delegated → `Mail.Send`.
-4. Copy the *Application (client) ID* into `clientId` in `docs/config.js` and redeploy `docs/`.
+**What a recipe can do.** Read spreadsheet or CSV rows, read PDF or body text, pick out lines of text by pattern, list attachments, pick single values from the subject, body, sender, file names, text or a cell, and write one or more output files with a formula per column. The formula language and every recipe field are described in the system prompt in `api/src/functions/teach.js`. Not yet possible: reading values from inside a scanned PDF (the file name can be used), PDF output, and attachments over 3 MB on the draft.
 
-Each user is asked once to let iLA send mail on their behalf. Sign-in uses nested app authentication, which works in Outlook on the web, new Outlook and current classic Outlook.
+## Setup
 
-## 1. Host the web files (free, about 5 minutes)
+### 1. Entra app registration (one-off)
 
-1. Create a public GitHub repo called `ila-outlook-addin` and push this folder to it.
-2. In the repo, go to Settings → Pages → Source: *Deploy from a branch* → `main` / `/docs` → Save.
-3. Check that https://yyi921.github.io/ila-outlook-addin/taskpane.html loads.
+entra.microsoft.com → App registrations → `iLA Outlook` (or New registration; supported accounts: *Accounts in any organizational directory*).
 
-## 2. Build the package
+1. Authentication → platform *Single-page application* → redirect URI `brk-multihub://yyi921.github.io` (the host only; add `brk-multihub://ila.works` after the move).
+2. API permissions → Add → Microsoft Graph → Delegated → `Mail.ReadWrite`. `Mail.Send` is no longer used and can be removed.
+3. Expose an API → set the Application ID URI to `api://<client ID>` → Add a scope named `access_as_user`, consent by *Admins and users*. The pane uses this to prove to the teaching service who is calling.
+4. Put the Application (client) ID in `clientId` in `docs/config.js`.
+
+Each user is asked once to let iLA read and write their mail. Some organisations require an administrator to approve `Mail.ReadWrite`.
+
+### 2. Teaching service on Azure
+
+1. In the Azure portal create a **Function App**: runtime Node.js 20, Linux, Consumption or Flex Consumption plan.
+2. Settings → Environment variables: `ANTHROPIC_API_KEY` (from platform.claude.com) and `ILA_CLIENT_ID` (the Entra client ID). Optional: `ILA_MODEL` (default `claude-opus-5-5`), `ILA_EFFORT` (default `medium`).
+3. API → CORS: allow the pane's origin, `https://yyi921.github.io` (later `https://ila.works`).
+4. Deploy from the `api/` folder with Azure Functions Core Tools: `npm install`, then `func azure functionapp publish <app name>`.
+5. Put the address in `apiBase` in `docs/config.js`, for example `https://<app name>.azurewebsites.net/api`.
+
+The function checks the caller's Microsoft sign-in, forwards the demonstration to Claude and returns the recipe. It logs token counts only, never email content. If Claude declines a request, a fallback Claude model answers in the same call.
+
+To run it locally: copy `api/local.settings.example.json` to `api/local.settings.json`, add the key, and run `func start` in `api/`.
+
+### 3. Host the web files
+
+The pane is static files, served today from GitHub Pages (`main` / `/docs`). Check that https://yyi921.github.io/ila-outlook-addin/taskpane.html loads. Azure Static Web Apps or Blob static website hosting work equally well; only the base URL changes.
+
+### 4. Build and install the package
 
 ```bash
 python build.py https://yyi921.github.io/ila-outlook-addin
 ```
-This creates `dist/ila-outlook.zip`, which is the file you upload.
 
-## 3. Install it in your tenant (sign in as ErinYin@AFISCONSULTANCYPTYLTD.onmicrosoft.com)
+This writes `dist/ila-outlook.zip`. Upload it in Teams (Apps → Manage your apps → Upload a custom app) or in the Microsoft 365 admin center (Settings → Integrated apps → Upload custom apps). The button **Open iLA** appears on the ribbon of an open email within a few minutes; classic Outlook for Windows can take up to 24 hours.
 
-**Option A: Teams (quickest)**
-Teams → Apps → Manage your apps → Upload an app → *Upload a custom app* → choose `ila-outlook.zip` → Add.
-If the upload option is missing, turn it on in the Teams admin center: Teams apps → Setup policies → Global → *Upload custom apps* = On. Allow a few hours for the change to apply.
+If you change only files in `docs/` or `api/`, redeploy those; the package does not need re-uploading. Bump `VERSION` in `build.py` whenever the manifest changes, and keep `APP_ID` unchanged.
 
-**Option B: Microsoft 365 admin center (deploy to users)**
-admin.microsoft.com → Settings → Integrated apps → *Upload custom apps* → upload the zip → assign it to yourself.
+## Testing
 
-## 4. Try it
+```bash
+node --test tests/engine.test.js      # engine: matching, Excel/CSV/PDF reading, formulas, outputs
+python -m http.server 8766            # then open http://127.0.0.1:8766/tests/pane.html
+```
 
-Open an email in Outlook on the web (outlook.office.com) or the new Outlook. The **Open iLA** button appears on the ribbon; if you don't see it, check the **Apps** button or the "…" menu. It can take a few minutes to appear, and up to 24 hours in classic Outlook for Windows.
+`tests/pane.html` drives the pane through teach, approve, match and run against the stand-in mailbox and ends in PASS or FAIL. Opening `docs/taskpane.html` from a local server gives the same browser test mode by hand: describe an email, pick its attachments, and paste a recipe in place of the AI step.
 
-## Moving to ila.works/ila2 later
+## Towards Automatic mode (Phase B)
 
-1. Serve the contents of `docs/` at `https://ila.works/ila2/` (as Django static files, or one view per file).
-2. Run `python build.py https://ila.works/ila2`.
-3. Increase `VERSION` in `build.py` (for example to 1.0.1), rebuild, and upload the new zip.
-4. Keep `APP_ID` unchanged so Outlook treats it as the same app.
-
-## Notes
-- If you change only files in `docs/`, you just redeploy those files. You don't need to re-upload the package.
-- PDFs over 3 MB are not sent automatically; download them from the pane and email them by hand.
-- Replace `make_icons.py`'s placeholder icons with real brand icons before you publish.
-- Publishing to the Marketplace requires live privacy and terms pages at the URLs in `build.py`.
+- A server loads `engine.js` and `mail.js` as they are, passing its own `getToken`.
+- Every process already carries `schema` and `mode: "manual"`; switching one to automatic is a field change.
+- Processed emails carry a stamp (`iLAProcessed`), so a second run can be detected.
+- `engine.rank()` needs only the sender, subject, body and attachment names, so a server can match without downloading files.

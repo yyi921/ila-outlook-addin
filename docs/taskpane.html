@@ -12,57 +12,27 @@
     }, true);
   </script>
   <script src="https://appsforoffice.microsoft.com/lib/1/hosted/office.js"></script>
-  <link rel="stylesheet" href="taskpane.css?v=4" />
+  <link rel="stylesheet" href="taskpane.css?v=6" />
 </head>
 <body>
   <header>
     <img src="assets/icon-32.png" alt="" width="24" height="24" />
     <h1>iLA</h1>
-    <span class="tag">test</span>
   </header>
 
-  <main id="app">
-    <p id="status" class="muted">Loading email…</p>
-
-    <section id="email" hidden>
-      <dl id="meta">
-        <dt>From</dt>      <dd id="from"></dd>
-        <dt>Subject</dt>   <dd id="subject"></dd>
-        <dt>Received</dt>  <dd id="received"></dd>
-      </dl>
-
-      <div id="testmode" hidden>
-        <p class="muted">Test mode (not in Outlook). Pick DDTA PDFs to check the invoices. Nothing is sent.</p>
-        <input id="files" type="file" accept="application/pdf" multiple />
-      </div>
-
-      <h2>DDTA to Lightyear <span id="ddta-count" class="muted"></span></h2>
-      <p id="ddta-empty" class="muted">No DDTA PDFs attached to this email.</p>
-      <div id="ddta-list"></div>
-      <label class="test-toggle"><input id="test" type="checkbox" /> Test: send to me, not Lightyear</label>
-      <p class="muted small">Each ticked DDTA goes as its own email to <span id="ly-address"></span>: AP invoice page first, then the DDTA scan.</p>
-      <div class="actions">
-        <button id="send" class="primary" disabled>Send to Lightyear</button>
-      </div>
-      <p id="send-note" class="note warn"></p>
-      <p id="toast" class="muted" aria-live="polite"></p>
-
-      <h2>Other attachments <span id="att-count" class="muted"></span></h2>
-      <ul id="attachments"></ul>
-
-      <h2>Preview</h2>
-      <p id="preview" class="preview"></p>
-
-      <div class="actions">
-        <button id="copy">Copy summary</button>
-      </div>
-    </section>
+  <main>
+    <p id="status" class="muted">Starting…</p>
+    <p id="banner" class="note good" hidden></p>
+    <div id="view"></div>
   </main>
 
-  <script src="vendor/pdf-lib.min.js?v=4"></script>
+  <script src="vendor/xlsx.full.min.js?v=6"></script>
+  <script src="vendor/pdf.min.js?v=6"></script>
   <script src="vendor/msal-browser.min.js?v=4"></script>
-  <script src="config.js?v=5"></script>
-  <script src="ddta.js?v=4"></script>
-  <script src="taskpane.js?v=4"></script>
+  <script src="config.js?v=6"></script>
+  <script src="engine.js?v=6"></script>
+  <script src="mail.js?v=6"></script>
+  <script src="mock.js?v=6"></script>
+  <script src="taskpane.js?v=6"></script>
 </body>
 </html>
