@@ -42,17 +42,23 @@ const Recipe = z.object({
   })),
   outputs: z.array(z.object({
     filename: z.string(),
-    format: z.enum(["csv", "xlsx", "xls"]),
+    format: z.enum(["csv", "xlsx", "xls", "pdf"]),
     includeHeader: z.boolean(),
     headers: z.array(z.string()),
     lines: z.array(z.object({ rowsFrom: z.string(), where: z.string(), values: z.array(z.string()) })),
+    title: z.string(),
+    details: z.array(z.object({ label: z.string(), value: z.string() })),
+    footer: z.array(z.object({ label: z.string(), value: z.string() })),
+    template: z.string(),
+    splitBy: z.string(),
+    append: z.string(),
   })),
-  reply: z.object({ body: z.string() }),
+  reply: z.object({ to: z.string(), body: z.string() }),
   questions: z.array(z.string()),
   notes: z.string(),
 });
 
-const SYSTEM = `You set up automations for iLA, an Outlook add-in used by accountants and bookkeepers. A user has opened one email and is showing iLA a task they do whenever an email like it arrives: typically, read the attachment and produce a file such as a journal in CSV or Excel. From this one demonstration you write a "recipe": a JSON description of how to recognise such emails and what to build from them.
+const SYSTEM = `You set up automations for iLA, an Outlook add-in used by accountants and bookkeepers. A user has opened one email and is showing iLA a task they do whenever an email like it arrives: typically, read the attachment and produce a file such as a journal in CSV or Excel. The file can also be a PDF, such as an invoice. From this one demonstration you write a "recipe": a JSON description of how to recognise such emails and what to build from them.
 
 The recipe is not run by you. It is run later by a small deterministic engine inside the add-in, on future emails you will never see, with no AI involved. So the recipe has to capture the general rule behind the demonstration, using only what the engine can do, described below. You see a cut-down view of the email and files (first rows of each sheet, the first part of any text), which is enough to learn the layout; the engine reads the whole file.
 
@@ -75,9 +81,20 @@ Set fields that do not apply to "" or 0.
 
 fields: single named values. from says where to look: "subject", "body", "sender", "senderName", "received" (date of the email), "attachmentName" (file name of the input named in input), "text" (text of that input), "cell" (pattern is a cell reference such as "B3" on a table input) or "formula" (pattern is a formula over earlier fields). For the searching kinds, pattern is a regular expression and the value is its first capture group; matching ignores case. type "number" strips currency symbols and commas; type "date" accepts most written dates, day before month, and stores YYYY-MM-DD. optional false means the run stops with a clear message when the value is missing, which is usually what the user wants.
 
-outputs: the files to build. headers are the column headings; when the user supplies a template file, copy its headings exactly and in order. lines describe the rows: each line has rowsFrom (an input name: one output row per row of that input; "" for a single fixed row), where (a formula; the row is kept when it is true; "" keeps all) and values (one formula per column, "" for an empty cell). Several lines are written one after another, so a journal with a debit and a credit per source row is two lines with the same rowsFrom. format is "csv", "xlsx" or "xls". filename and reply.body are plain text that may contain formulas in braces, e.g. "journal {date(received, \\"YYMMDD\\")}.csv".
+outputs: the files to build. headers are the column headings; when the user supplies a template file, copy its headings exactly and in order. lines describe the rows: each line has rowsFrom (an input name: one output row per row of that input; "" for a single fixed row), where (a formula; the row is kept when it is true; "" keeps all) and values (one formula per column, "" for an empty cell). Several lines are written one after another, so a journal with a debit and a credit per source row is two lines with the same rowsFrom. format is "csv", "xlsx", "xls" or "pdf". filename, title, reply.to and reply.body are plain text that may contain formulas in braces, e.g. "journal {date(received, \\"YYMMDD\\")}.csv".
 
-reply.body: a short covering note for the draft reply the file is attached to.
+PDF outputs (format "pdf") use four more parts; for other formats set them to "" or []:
+- title: the heading at the top of the page, e.g. "Tax invoice {invoiceNo}".
+- details: label and value pairs printed under the title (invoice number, date, bill-to and so on). Each value is a formula.
+- headers and lines: the table of line items, exactly as for a spreadsheet. Both may be empty when the document has no table.
+- footer: label and value pairs printed after the table, right-aligned, for totals.
+The engine lays this out itself as a plain, clean A4 page: it cannot reproduce logos, colours or the exact layout of a sample document. The one way to match a layout exactly is a fillable PDF form: when an uploaded PDF lists formFields, set template to that file's name and give one details (or footer) entry per field you fill, with label equal to the field name; the table is not used in that case, and the file must be saved as a control file. A PDF without formFields cannot be used as a template, so lay the page out with title, details, table and footer instead and say so briefly in notes.
+- append: the name of an attachment input whose PDF files are added as extra pages after the built page (for example the original scan behind a cover invoice); "" for none.
+
+splitBy (any format): the name of an input; one file is built per row of that input instead of one file in all. Use it with a "files" input when each attachment needs its own output. filename, title, details and footer may then use that row's columns, e.g. [Name], and so may lines whose rowsFrom is "" or the same input. With append set to the same "files" input, each PDF gets only its own attachment added. Give each file a distinct filename.
+
+reply.body: a short covering note for the draft the files are attached to.
+reply.to: who the draft is addressed to. Leave "" to reply to the sender, which is the usual case. When the output should go to someone else, give their address, or a formula in braces that yields it, e.g. "{buyerEmail}" from a field, or a fixed address the user stated; separate several with semicolons. The draft is never sent automatically; the user reviews and sends it.
 
 ## Formulas
 
@@ -89,7 +106,7 @@ A literal value needs quotes ("JNL"), otherwise it is read as a field name. Insi
 
 ## Control files
 
-Files the user uploads while teaching (a template, an account mapping) can be saved with the process. Read one as an input with source "control" only when the recipe needs its rows at run time, for example a mapping table used with lookup. A template that only fixes the layout needs no input: copy its headings into headers.
+Files the user uploads while teaching (a template, an account mapping) can be saved with the process. Read one as an input with source "control" only when the recipe needs its rows at run time, for example a mapping table used with lookup. A spreadsheet template that only fixes the layout needs no input: copy its headings into headers. A fillable PDF form used as an output template is named in that output's template and needs no input either.
 
 ## What to return
 

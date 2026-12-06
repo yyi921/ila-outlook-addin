@@ -313,7 +313,7 @@ function fromUtf8(bytes) { return new TextDecoder("utf-8").decode(bytes); }
 
 function libs(ctx) {
   const g = typeof self !== "undefined" ? self : globalThis;
-  return { XLSX: (ctx && ctx.XLSX) || g.XLSX, pdfjsLib: (ctx && ctx.pdfjsLib) || g.pdfjsLib };
+  return { XLSX: (ctx && ctx.XLSX) || g.XLSX, pdfjsLib: (ctx && ctx.pdfjsLib) || g.pdfjsLib, PDFLib: (ctx && ctx.PDFLib) || g.PDFLib };
 }
 
 /* Every sheet as a grid of plain values. Dates become "YYYY-MM-DD" text. */
@@ -462,6 +462,7 @@ function rank(processes, email) {
 
 /* ---------- Checking a process ---------- */
 
+const FORMATS = ["csv", "xlsx", "xls", "pdf"];
 const FIELD_SOURCES = ["subject", "body", "sender", "senderName", "received", "attachmentName", "text", "cell", "formula"];
 const RESERVED = ["subject", "sender", "senderName", "received", "today", "true", "false"];
 
@@ -508,9 +509,26 @@ function validate(recipe) {
   list(recipe.outputs).forEach((o, n) => {
     const at = `Output ${n + 1} (${o.filename || "unnamed"})`;
     need(!isBlank(o.filename), `${at}: needs a file name.`);
-    need(["csv", "xlsx", "xls"].includes(o.format), `${at}: format must be csv, xlsx or xls.`);
-    need(list(o.headers).length > 0, `${at}: needs column headings.`);
-    need(list(o.lines).length > 0, `${at}: needs at least one line.`);
+    need(FORMATS.includes(o.format), `${at}: format must be csv, xlsx, xls or pdf.`);
+    const pairs = list(o.details).concat(list(o.footer));
+    if (o.format === "pdf") {
+      need(list(o.headers).length > 0 || pairs.length > 0, `${at}: a PDF needs details or a table.`);
+      need(list(o.headers).length === 0 || list(o.lines).length > 0, `${at}: the table needs at least one line.`);
+      if (!isBlank(o.template)) need(pairs.length > 0, `${at}: a template needs details to fill it in with.`);
+    } else {
+      need(list(o.headers).length > 0, `${at}: needs column headings.`);
+      need(list(o.lines).length > 0, `${at}: needs at least one line.`);
+    }
+    pairs.forEach((d) => {
+      need(!isBlank(d.label), `${at}: a detail has no label.`);
+      if (!isBlank(d.value)) { try { parseFormula(d.value); } catch (e) { errs.push(`${at}, ${d.label}: ${e.message}`); } }
+    });
+    if (!isBlank(o.splitBy)) need(inputNames.has(o.splitBy), `${at}: there is no input called "${o.splitBy}" to split by.`);
+    if (!isBlank(o.append)) {
+      need(o.format === "pdf", `${at}: only a PDF can have attachments added to it.`);
+      const inp = list(recipe.inputs).find((i) => i.name === o.append);
+      need(inp && inp.source === "attachment", `${at}: "${o.append}" is not an attachment input.`);
+    }
     list(o.lines).forEach((l, k) => {
       const lat = `${at}, line ${k + 1}`;
       if (!isBlank(l.rowsFrom)) need(inputNames.has(l.rowsFrom), `${lat}: there is no input called "${l.rowsFrom}".`);
@@ -521,6 +539,9 @@ function validate(recipe) {
       });
     });
   });
+  for (const part of [recipe.reply && recipe.reply.to, recipe.reply && recipe.reply.body]) {
+    for (const m of str(part).matchAll(/\{([^{}]+)\}/g)) { try { parseFormula(m[1]); } catch (e) { errs.push(`Draft reply: ${e.message}`); } }
+  }
   return errs;
 }
 
@@ -530,9 +551,18 @@ const MIME = {
   csv: "text/csv",
   xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
   xls: "application/vnd.ms-excel",
+  pdf: "application/pdf",
 };
 
 function pickAttachments(email, sel) { return list(email.attachments).filter((a) => attachmentFits(a, sel)); }
+
+function controlFile(ctx, name) {
+  const wanted = low(name).trim();
+  const file = list(ctx.controlFiles).find((f) => low(f.name) === wanted) ||
+               list(ctx.controlFiles).find((f) => wanted && low(f.name).includes(wanted));
+  if (!file) throw fail(`Control file "${name}" is not saved with this process.`);
+  return file;
+}
 
 async function loadInput(input, email, ctx) {
   let file = null;
@@ -545,10 +575,7 @@ async function loadInput(input, email, ctx) {
     if (!found.length) throw fail(`This email has no ${[input.nameContains, input.ext ? "." + input.ext : ""].join("").trim() || ""} attachment for "${input.name}".`);
     file = found[0];
   } else if (input.source === "control") {
-    const wanted = low(input.nameContains).trim();
-    file = list(ctx.controlFiles).find((f) => low(f.name) === wanted) ||
-           list(ctx.controlFiles).find((f) => wanted && low(f.name).includes(wanted));
-    if (!file) throw fail(`Control file "${input.nameContains}" is not saved with this process.`);
+    file = controlFile(ctx, input.nameContains);
   }
 
   if (input.source === "body") {
@@ -626,7 +653,8 @@ function fieldValue(f, email, tables, fields) {
   return typeof v === "string" ? v.trim() : v;
 }
 
-function buildFile(output, rows, ctx) {
+async function buildFile(output, rows, parts, ctx) {
+  if (output.format === "pdf") return buildPdf(output, rows, parts, ctx);
   const table = output.includeHeader === false ? rows : [output.headers].concat(rows);
   if (output.format === "csv") return utf8(toCsv(table));
   const { XLSX } = libs(ctx);
@@ -634,6 +662,136 @@ function buildFile(output, rows, ctx) {
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(table.map((r) => r.map((v) => (typeof v === "number" ? cleanNum(v) : v)))), "Sheet1");
   return new Uint8Array(XLSX.write(wb, { type: "array", bookType: output.format === "xls" ? "biff8" : "xlsx" }));
+}
+
+/* ---------- PDF output ----------
+   Either a fillable PDF template is filled in (details and footer labels are its field names),
+   or iLA lays out a plain page: title, details, table, footer. PDFs from the email can be
+   added after it. */
+
+/* The built-in PDF fonts cover Western European text only. */
+function pdfText(v) {
+  return cellText(v)
+    .replace(/[‘’′]/g, "'").replace(/[“”″]/g, '"').replace(/[–—−]/g, "-")
+    .replace(/…/g, "...").replace(/[•●]/g, "*").replace(/[\t   ]/g, " ")
+    .replace(/[^\n\x20-\x7E\xA1-\xFF]/g, "?");
+}
+function wrapText(text, font, size, width) {
+  const out = [];
+  for (const para of pdfText(text).split(/\r?\n/)) {
+    let line = "";
+    for (let word of para.split(" ")) {
+      while (font.widthOfTextAtSize(word, size) > width && word.length > 1) {      // a word wider than the column
+        let n = word.length;
+        while (n > 1 && font.widthOfTextAtSize((line ? line + " " : "") + word.slice(0, n), size) > width) n--;
+        if (line && n <= 1) { out.push(line); line = ""; continue; }
+        out.push((line ? line + " " : "") + word.slice(0, n)); line = ""; word = word.slice(n);
+      }
+      const next = line ? line + " " + word : word;
+      if (line && font.widthOfTextAtSize(next, size) > width) { out.push(line); line = word; } else line = next;
+    }
+    out.push(line);
+  }
+  return out;
+}
+
+async function fillPdfTemplate(PDFLib, template, pairs) {
+  let doc;
+  try { doc = await PDFLib.PDFDocument.load(template.bytes, { ignoreEncryption: true }); }
+  catch (e) { throw fail(`${template.name} could not be opened as a PDF: ${e.message}`); }
+  const form = doc.getForm();
+  const names = form.getFields().map((f) => f.getName());
+  if (!names.length) throw fail(`${template.name} has no fillable fields, so iLA cannot fill it in. Without a template iLA lays the PDF out itself.`);
+  for (const d of pairs) {
+    const name = names.find((n) => low(n).trim() === low(d.label).trim());
+    if (!name) throw fail(`${template.name} has no field called "${d.label}". Its fields: ${names.join(", ")}.`);
+    const f = form.getField(name);
+    if (typeof f.setText === "function") f.setText(pdfText(d.value));
+    else if (typeof f.check === "function") { if (truthy(d.value)) f.check(); else f.uncheck(); }
+    else if (typeof f.select === "function") f.select(pdfText(d.value));
+    else throw fail(`Field "${name}" in ${template.name} is not a kind iLA can fill in.`);
+  }
+  form.flatten();
+  return doc;
+}
+
+async function drawPdf(PDFLib, title, details, headers, rows, footer) {
+  const doc = await PDFLib.PDFDocument.create();
+  const font = await doc.embedFont(PDFLib.StandardFonts.Helvetica), bold = await doc.embedFont(PDFLib.StandardFonts.HelveticaBold);
+  const W = 595.28, H = 841.89, M = 40, right = W - M, avail = W - 2 * M;
+  const grey = PDFLib.rgb(0.93, 0.93, 0.93), rule = PDFLib.rgb(0.8, 0.8, 0.8);
+  let page = doc.addPage([W, H]), y = H - M;
+  const room = (h) => { if (y - h < M) { page = doc.addPage([W, H]); y = H - M; return true; } return false; };
+  const put = (t, x, f, size) => page.drawText(t, { x, y: y - size, font: f, size });
+
+  if (!isBlank(title)) {
+    for (const l of wrapText(title, bold, 16, avail)) { room(22); put(l, M, bold, 16); y -= 22; }
+    y -= 6;
+  }
+  if (details.length) {
+    const labelW = Math.min(190, Math.max(...details.map((d) => bold.widthOfTextAtSize(pdfText(d.label), 10))) + 14);
+    for (const d of details) {
+      const lines = wrapText(d.value, font, 10, avail - labelW);
+      room(lines.length * 14);
+      put(pdfText(d.label), M, bold, 10);
+      for (const l of lines) { put(l, M + labelW, font, 10); y -= 14; }
+    }
+    y -= 10;
+  }
+  if (headers.length) {
+    const size = 9, padX = 4, lineH = 11.5;
+    const numeric = headers.map((h, c) => rows.length > 0 && rows.every((r) => isBlank(r[c]) || looksNumeric(r[c])));
+    let widths = headers.map((h, c) => Math.max(bold.widthOfTextAtSize(pdfText(h), size),
+      ...rows.slice(0, 500).map((r) => font.widthOfTextAtSize(pdfText(r[c]).split("\n")[0], size))) + 2 * padX + 2);
+    const total = widths.reduce((a, b) => a + b, 0);
+    if (total > avail) {                       // narrow the widest columns until the table fits
+      const floor = Math.min(60, avail / headers.length);
+      let over = total - avail;
+      const wide = widths.map((w, i) => ({ w, i })).filter((x) => x.w > floor).sort((a, b) => b.w - a.w);
+      const spare = wide.reduce((a, x) => a + (x.w - floor), 0);
+      wide.forEach((x) => { widths[x.i] = x.w - Math.min(x.w - floor, (over * (x.w - floor)) / spare); });
+    } else widths = widths.map((w) => (w * avail) / total);
+    const xs = widths.map((w, i) => M + widths.slice(0, i).reduce((a, b) => a + b, 0));
+    const drawRow = (cells, f, fill) => {
+      const wrapped = cells.map((c, i) => wrapText(c, f, size, widths[i] - 2 * padX));
+      const h = Math.max(...wrapped.map((l) => l.length)) * lineH + 6;
+      const moved = room(h);
+      if (moved && !fill) drawRow(headers, bold, true);
+      if (fill) page.drawRectangle({ x: M, y: y - h, width: avail, height: h, color: grey });
+      wrapped.forEach((lines, i) => lines.forEach((l, k) => {
+        const x = numeric[i] ? xs[i] + widths[i] - padX - f.widthOfTextAtSize(l, size) : xs[i] + padX;
+        page.drawText(l, { x, y: y - 3 - size - k * lineH, font: f, size });
+      }));
+      y -= h;
+      page.drawLine({ start: { x: M, y }, end: { x: right, y }, thickness: 0.5, color: rule });
+    };
+    drawRow(headers, bold, true);
+    rows.forEach((r) => drawRow(headers.map((h, c) => r[c]), font, false));
+    y -= 12;
+  }
+  for (const d of footer) {
+    room(15);
+    const v = pdfText(d.value).split("\n")[0], l = pdfText(d.label);
+    put(v, right - 4 - font.widthOfTextAtSize(v, 10), font, 10);
+    put(l, right - 110 - bold.widthOfTextAtSize(l, 10), bold, 10);
+    y -= 15;
+  }
+  return doc;
+}
+
+async function buildPdf(output, rows, parts, ctx) {
+  const { PDFLib } = libs(ctx);
+  if (!PDFLib) throw fail("The PDF writer did not load.");
+  const doc = parts.template
+    ? await fillPdfTemplate(PDFLib, parts.template, parts.details.concat(parts.footer))
+    : await drawPdf(PDFLib, parts.title, parts.details, list(output.headers), rows.map((r) => r.map(cellText)), parts.footer);
+  for (const f of parts.append) {
+    let src;
+    try { src = await PDFLib.PDFDocument.load(f.bytes, { ignoreEncryption: true }); }
+    catch (e) { throw fail(`${f.name} could not be added to the PDF: ${e.message}`); }
+    (await doc.copyPages(src, src.getPageIndices())).forEach((pg) => doc.addPage(pg));
+  }
+  return new Uint8Array(await doc.save());
 }
 
 function safeFilename(name, format) {
@@ -660,31 +818,63 @@ async function run(recipe, email, ctx) {
   };
   for (const f of list(recipe.fields)) fields[f.name] = fieldValue(f, email, tables, fields);
 
-  const outputs = [], warnings = [];
+  const outputs = [], warnings = [], used = {};
   for (const o of recipe.outputs) {
-    const rows = [];
-    for (const line of o.lines) {
-      const source = isBlank(line.rowsFrom) ? [null] : tables[line.rowsFrom].rows;
-      source.forEach((row, i) => {
-        const c = { row, rowTable: line.rowsFrom, fields, tables, rownum: i + 1 };
-        try {
-          if (!isBlank(line.where) && !truthy(evaluate(line.where, c))) return;
-          rows.push(line.values.map((v) => (isBlank(v) ? "" : evaluate(v, c))));
-        } catch (e) {
-          if (!e.ila) throw e;
-          throw fail(row ? `${o.filename}, row ${i + 1} of ${line.rowsFrom}: ${e.message}` : `${o.filename}: ${e.message}`);
+    // splitBy: one file per row of that input (for example one PDF per attachment).
+    const groups = isBlank(o.splitBy) ? [null] : tables[o.splitBy].rows;
+    if (!groups.length) warnings.push(`${o.filename}: nothing to build, because ${o.splitBy} is empty.`);
+    for (let g = 0; g < groups.length; g++) {
+      const base = { row: groups[g], rowTable: o.splitBy, fields, tables, rownum: g + 1 };
+      const at = groups[g] ? `${o.filename}, ${o.splitBy} ${g + 1}` : o.filename;
+      const rows = [];
+      let pairs, title, filename;
+      try {
+        for (const line of list(o.lines)) {
+          const own = isBlank(line.rowsFrom) || line.rowsFrom === o.splitBy;     // a line about the split row itself
+          const source = own ? [groups[g]] : tables[line.rowsFrom].rows;
+          source.forEach((row, i) => {
+            const c = own ? base : { row, rowTable: line.rowsFrom, fields, tables, rownum: i + 1 };
+            try {
+              if (!isBlank(line.where) && !truthy(evaluate(line.where, c))) return;
+              rows.push(line.values.map((v) => (isBlank(v) ? "" : evaluate(v, c))));
+            } catch (e) {
+              if (!e.ila || own) throw e;
+              throw fail(`row ${i + 1} of ${line.rowsFrom}: ${e.message}`);
+            }
+          });
         }
+        pairs = (items) => list(items).map((d) => ({ label: str(d.label), value: isBlank(d.value) ? "" : cellText(evaluate(d.value, base)) }));
+        pairs = { details: pairs(o.details), footer: pairs(o.footer) };
+        title = fillTemplate(o.title || "", base);
+        filename = safeFilename(fillTemplate(o.filename, base), o.format);
+      } catch (e) {
+        if (!e.ila) throw e;
+        throw fail(`${at}: ${e.message}`);
+      }
+      if (used[low(filename)]) filename = filename.replace(/(\.[^.]+)$/, ` (${++used[low(filename)]})$1`); else used[low(filename)] = 1;
+
+      const parts = { title, details: pairs.details, footer: pairs.footer, template: null, append: [] };
+      if (o.format === "pdf") {
+        if (!isBlank(o.template)) { const t = controlFile(ctx, o.template); parts.template = { name: t.name, bytes: t.bytes || (await t.getBytes()) }; }
+        if (!isBlank(o.append)) {
+          const input = recipe.inputs.find((i) => i.name === o.append);
+          let files = pickAttachments(email, Object.assign({}, input, { ext: "pdf" }));
+          if (o.splitBy === o.append && groups[g] && groups[g].Name) files = files.filter((f) => f.name === groups[g].Name);
+          for (const f of files) parts.append.push({ name: f.name, bytes: await f.getBytes() });
+        }
+      } else if (!rows.length) warnings.push(`${filename} has no lines.`);
+      outputs.push({
+        filename, format: o.format, mime: MIME[o.format], title, details: pairs.details, footer: pairs.footer,
+        appended: parts.append.map((f) => f.name),
+        headers: list(o.headers).slice(), rows: rows.map((r) => r.map(cellText)), bytes: await buildFile(o, rows, parts, ctx),
       });
     }
-    if (!rows.length) warnings.push(`${o.filename} has no lines.`);
-    outputs.push({
-      filename: safeFilename(fillTemplate(o.filename, { fields, tables }), o.format),
-      format: o.format, mime: MIME[o.format], headers: o.headers.slice(),
-      rows: rows.map((r) => r.map(cellText)), bytes: buildFile(o, rows, ctx),
-    });
   }
   const replyBody = fillTemplate((recipe.reply && recipe.reply.body) || "", { fields, tables });
-  return { outputs, replyBody, fields, warnings };
+  // reply.to: who the draft is addressed to. Empty means the sender of the email.
+  const replyTo = fillTemplate((recipe.reply && recipe.reply.to) || "", { fields, tables }).split(/[;,]/).map((a) => a.trim()).filter(Boolean);
+  replyTo.forEach((a) => { if (!/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(a)) throw fail(`The draft cannot be addressed to "${a}": it is not an email address.`); });
+  return { outputs, replyBody, replyTo, fields, warnings };
 }
 
 /* ---------- Describing a process in plain words ---------- */
@@ -709,9 +899,15 @@ function describe(recipe) {
   if (list(recipe.fields).length) steps.push(`Pick out: ${recipe.fields.map((f) => f.name).join(", ")}.`);
   list(recipe.outputs).forEach((o) => {
     const per = list(o.lines).map((l) => (isBlank(l.rowsFrom) ? "one fixed line" : `one line per row of ${l.rowsFrom}${isBlank(l.where) ? "" : " (filtered)"}`));
-    steps.push(`Build ${o.filename} (${o.format}): ${per.join(", plus ")}.`);
+    let what = `Build ${o.filename} (${o.format})`;
+    if (!isBlank(o.splitBy)) what += `, one for each row of ${o.splitBy}`;
+    if (o.format === "pdf" && !isBlank(o.template)) what += `, by filling in ${o.template}`;
+    if (per.length) what += `: ${per.join(", plus ")}`;
+    if (o.format === "pdf" && !isBlank(o.append)) what += `. Add the PDF from the email after it`;
+    steps.push(what + ".");
   });
-  steps.push("Save a draft reply with the file attached in iLA > Draft. It is not sent.");
+  const to = recipe.reply && recipe.reply.to;
+  steps.push(`Save a draft ${isBlank(to) ? "reply" : "addressed to " + to} with the file attached in iLA > Draft. It is not sent.`);
   steps.push("Move the email to iLA > Filed.");
   return { criteria: crit, steps };
 }
@@ -730,6 +926,13 @@ async function digestFile(name, bytes, ctx) {
       out.pages = r.pages;
       out.text = r.text.slice(0, 8000);
       out.hasText = r.text.length > 0;
+      const { PDFLib } = libs(ctx);
+      if (PDFLib) {
+        try {
+          const names = (await PDFLib.PDFDocument.load(bytes, { ignoreEncryption: true })).getForm().getFields().map((f) => f.getName());
+          if (names.length) out.formFields = names.slice(0, 200);
+        } catch { /* not a form */ }
+      }
     } else if (["txt", "json", "xml", "htm", "html"].includes(ext)) out.text = fromUtf8(bytes).slice(0, 8000);
   } catch (e) { out.error = e.message; }
   return out;

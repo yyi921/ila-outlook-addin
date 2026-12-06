@@ -1,6 +1,6 @@
 # iLA for Outlook
 
-A task pane that opens beside an email in Outlook. The user teaches iLA a task once by showing it on an email; iLA saves the steps as a process, offers that process on later emails that fit, and on **Run** builds the output file (CSV, XLSX or XLS), saves a draft reply with the file attached and files the email. iLA never sends email.
+A task pane that opens beside an email in Outlook. The user teaches iLA a task once by showing it on an email; iLA saves the steps as a process, offers that process on later emails that fit, and on **Run** builds the output file (CSV, Excel or PDF), saves a draft reply with the file attached and files the email. iLA never sends email.
 
 This is Phase A (Manual mode). Phase B (Automatic mode) will run approved processes without the pane open; the code is laid out so that it reuses `engine.js` and `mail.js` unchanged.
 
@@ -30,7 +30,13 @@ data/              sample DDTAs and invoice templates (git-ignored: real patron 
 
 **Matching.** Each process has rules for sender, subject words, body words and attachments. The rules that are present are scored (weights: sender 30, subject 30, attachments 25, body 15) and processes are listed from the closest match down. 50% or more counts as a match; the rest appear under *Other processes*. Run is disabled when the email lacks a file the process reads. The rules can be edited on the review screen before approval.
 
-**What a recipe can do.** Read spreadsheet or CSV rows, read PDF or body text, pick out lines of text by pattern, list attachments, pick single values from the subject, body, sender, file names, text or a cell, and write one or more output files with a formula per column. The formula language and every recipe field are described in the system prompt in `api/src/functions/teach.js`. Not yet possible: reading values from inside a scanned PDF (the file name can be used), PDF output, and attachments over 3 MB on the draft.
+**What a recipe can do.** Read spreadsheet or CSV rows, read PDF or body text, pick out lines of text by pattern, list attachments, pick single values from the subject, body, sender, file names, text or a cell, and write one or more output files with a formula per column. Output can be CSV, XLSX, XLS or PDF. The formula language and every recipe field are described in the system prompt in `api/src/functions/teach.js`.
+
+**PDF output.** iLA lays out a plain A4 page itself: title, details, a table of lines and totals. It cannot copy the look of a sample document. The exception is a fillable PDF form saved as a control file: iLA fills its fields by name and the layout is exactly the form's. PDFs from the email can be added as extra pages, and one PDF can be built per attachment.
+
+**Draft recipient.** The draft is a reply to the sender unless the process names another address (fixed, or picked out of the email). It is still only a draft.
+
+Not yet possible: reading values from inside a scanned PDF (the file name can be used), one draft per output file, and attachments over 3 MB on the draft.
 
 ## Setup
 

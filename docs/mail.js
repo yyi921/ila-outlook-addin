@@ -151,12 +151,16 @@ function create(getToken) {
 
   /* ----- Finishing a run ----- */
 
-  /* Saves a reply to the email as a draft in iLA > Draft, with the files attached. Never sends. */
-  async function createDraftReply(emailId, bodyText, files) {
+  /* Saves a reply to the email as a draft in iLA > Draft, with the files attached. Never sends.
+     `to` (a list of addresses) replaces the sender as the recipient; empty leaves it a plain reply. */
+  async function createDraftReply(emailId, bodyText, files, to) {
     const f = await ensureFolders();
     for (const x of files) if (x.bytes.length > MAX_ATTACH) throw new Error(`${x.filename} is over 3 MB, which iLA cannot attach yet.`);
     const draft = await graph("POST", `/me/messages/${enc(emailId)}/createReply`, bodyText ? { comment: bodyText } : {});
     try {
+      if (to && to.length) {
+        await graph("PATCH", `/me/messages/${enc(draft.id)}`, { toRecipients: to.map((address) => ({ emailAddress: { address } })), ccRecipients: [] });
+      }
       for (const x of files) {
         await graph("POST", `/me/messages/${enc(draft.id)}/attachments`, {
           "@odata.type": "#microsoft.graph.fileAttachment", name: x.filename, contentType: x.mime, contentBytes: bytesToB64(x.bytes),

@@ -8,7 +8,7 @@
 <link rel="stylesheet" href="taskpane.css">
 <pre id="log"></pre>
 <main style="max-width:380px"><p id="status"></p><p id="banner" hidden></p><div id="view"></div></main>
-<script src="vendor/xlsx.full.min.js"></script><script src="vendor/pdf.min.js"></script>
+<script src="vendor/xlsx.full.min.js"></script><script src="vendor/pdf.min.js"></script><script src="vendor/pdf-lib.min.js"></script>
 <script src="config.js"></script><script src="engine.js"></script><script src="mail.js"></script><script src="mock.js"></script>
 <script>window.ILA_CONFIG.apiBase = "";</script>
 <script src="taskpane.js"></script>
@@ -21,8 +21,10 @@ const recipe = {
   inputs: [{ name: "src", kind: "table", source: "attachment", ext: "xlsx", nameContains: "stock", sheet: "", headerRow: 1, pattern: "" }],
   fields: [],
   outputs: [{ filename: "journal.csv", format: "csv", includeHeader: true, headers: ["Date", "Account", "Description", "Debit", "Credit"],
-    lines: [{ rowsFrom: "src", where: "", values: ['date([Date], "DD/MM/YYYY")', '"1310"', '"Transfer " & [Item]', "fixed([Qty] * [Unit Cost], 2)", '""'] }] }],
-  reply: { body: "Journal attached." }, questions: ["Which account should the credit go to?"], notes: "",
+    lines: [{ rowsFrom: "src", where: "", values: ['date([Date], "DD/MM/YYYY")', '"1310"', '"Transfer " & [Item]', "fixed([Qty] * [Unit Cost], 2)", '""'] }] },
+    { filename: "summary", format: "pdf", includeHeader: true, title: "Transfer summary", details: [{ label: "Lines", value: 'count("src")' }],
+      headers: ["Item", "Qty"], lines: [{ rowsFrom: "src", where: "", values: ["[Item]", "[Qty]"] }], footer: [{ label: "Units", value: 'sum("src", "Qty")' }], template: "", splitBy: "", append: "" }],
+  reply: { to: "accounts@warehouse.example", body: "Journal attached." }, questions: ["Which account should the credit go to?"], notes: "",
 };
 (async () => {
   try {
@@ -51,7 +53,7 @@ const recipe = {
     await click("Continue");
     await until("review", () => /Review the process/i.test(view().innerText));
     const review = view().innerText;
-    for (const want of ["Read the rows of the stock.xlsx attachment.", "journal.csv", "30/11/2026", "Transfer Widget B", "0.30", "Save journal-template.csv as a control file", "Which account should the credit go to?"])
+    for (const want of ["Read the rows of the stock.xlsx attachment.", "journal.csv", "30/11/2026", "Transfer Widget B", "0.30", "Save journal-template.csv as a control file", "Which account should the credit go to?", "summary.pdf", "Transfer summary", "Units", "Draft addressed to: accounts@warehouse.example"])
       if (!review.includes(want)) throw new Error("review is missing: " + want + "\n" + review);
     log("2 review shows steps, preview, control-file offer, question: ok");
 
@@ -73,7 +75,7 @@ const recipe = {
     field("From").value = "sam@warehouse.example"; setFiles(field("Attachments"), [xlsx()]);
     await click("Use this email");
     await click("Run");
-    await until("result", () => /Done\. A draft reply with journal\.csv is in iLA > Draft/.test(view().innerText));
+    await until("result", () => /Done\. A draft to accounts@warehouse\.example with journal\.csv, summary\.pdf is in iLA > Draft/.test(view().innerText));
     if (!/Transfer Widget A/.test(view().innerText)) throw new Error("result has no preview");
     log("5 run: draft saved, email filed, result shown: ok");
     log("PASS");
