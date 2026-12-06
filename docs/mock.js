@@ -19,7 +19,7 @@ function create() {
       return p;
     },
     deleteProcess: async (id) => { const i = processes.findIndex((x) => x.id === id); if (i >= 0) processes.splice(i, 1); },
-    createDraftReply: async (emailId, body, files) => { log.push({ draft: body, files: files.map((f) => f.filename) }); return "draft" + ++n; },
+    createDraftReply: async (emailId, body, files, to) => { log.push({ draft: body, to: to || [], files: files.map((f) => f.filename) }); return "draft" + ++n; },
     fileEmail: async (emailId, stamp) => { log.push({ filed: emailId, stamp }); return emailId; },
   };
 }

@@ -188,7 +188,7 @@ async function runProcess(p, note, btn) {
     const result = await E.run(p.recipe, email, { controlFiles: p.controlFiles });
     stage = "draft";
     say("Saving the draft reply…");
-    await mail.createDraftReply(email.id, result.replyBody, result.outputs);
+    await mail.createDraftReply(email.id, result.replyBody, result.outputs, result.replyTo);
     stage = "file";
     say("Filing the email…");
     await mail.fileEmail(email.id, { processId: p.recipe.id, name: p.recipe.name, at: new Date().toISOString(), mode: "manual" });
@@ -204,7 +204,8 @@ function renderResult(p, result) {
   view = "busy";
   const box = clear();
   const names = result.outputs.map((o) => o.filename).join(", ");
-  box.append(el("p", "note good", `Done. A draft reply with ${names} is in iLA > Draft (not sent), and the email is in iLA > Filed.`));
+  const draft = result.replyTo.length ? `draft to ${result.replyTo.join(", ")}` : "draft reply";
+  box.append(el("p", "note good", `Done. A ${draft} with ${names} is in iLA > Draft (not sent), and the email is in iLA > Filed.`));
   result.warnings.forEach((w) => box.append(el("p", "note warn", w)));
   result.outputs.forEach((o) => box.append(outputPreview(o)));
   box.append(el("div", "actions", null, [button("Back", "primary", () => { itemChangedWhileAway = true; goHome(); })]));
@@ -212,13 +213,24 @@ function renderResult(p, result) {
 
 function outputPreview(o) {
   const wrap = el("div", "output");
-  const head = el("div", "card-head", null, [el("strong", "", o.filename), el("span", "muted small", `${o.rows.length} line${o.rows.length === 1 ? "" : "s"}`)]);
-  const scroller = el("div", "table-scroll");
-  const table = el("table");
-  table.append(el("tr", "", null, o.headers.map((h) => el("th", "", h))));
-  o.rows.slice(0, 8).forEach((r) => table.append(el("tr", "", null, r.map((c) => el("td", "", c)))));
-  scroller.append(table);
-  wrap.append(head, scroller);
+  const head = el("div", "card-head", null, [el("strong", "", o.filename), el("span", "muted small", o.headers.length ? `${o.rows.length} line${o.rows.length === 1 ? "" : "s"}` : "")]);
+  wrap.append(head);
+  if (o.title) wrap.append(el("p", "small", o.title));
+  const pairs = (o.details || []).concat(o.footer || []);
+  if (pairs.length) {
+    const dl = el("dl", "pairs");
+    pairs.forEach((d) => dl.append(el("dt", "", d.label), el("dd", "", d.value)));
+    wrap.append(dl);
+  }
+  if (o.headers.length) {
+    const scroller = el("div", "table-scroll");
+    const table = el("table");
+    table.append(el("tr", "", null, o.headers.map((h) => el("th", "", h))));
+    o.rows.slice(0, 8).forEach((r) => table.append(el("tr", "", null, r.map((c) => el("td", "", c)))));
+    scroller.append(table);
+    wrap.append(scroller);
+  }
+  if ((o.appended || []).length) wrap.append(el("p", "small muted", "Followed by: " + o.appended.join(", ")));
   if (o.rows.length > 8) wrap.append(el("p", "small muted", `First 8 of ${o.rows.length} lines shown.`));
   wrap.append(button("Download " + o.filename, "link", () => download(o.filename, o.bytes, o.mime)));
   return wrap;
@@ -349,7 +361,8 @@ function renderReview() {
   if (teach.preview) {
     teach.preview.warnings.forEach((w) => box.append(el("p", "note warn", w)));
     teach.preview.outputs.forEach((o) => box.append(outputPreview(o)));
-    if (teach.preview.replyBody) box.append(el("p", "small muted", "Draft reply text: " + teach.preview.replyBody));
+    if (teach.preview.replyTo.length) box.append(el("p", "small muted", "Draft addressed to: " + teach.preview.replyTo.join(", ")));
+    if (teach.preview.replyBody) box.append(el("p", "small muted", "Draft text: " + teach.preview.replyBody));
   } else {
     box.append(el("p", "note bad", "iLA could not produce the file from this email: " + teach.error));
   }
@@ -392,7 +405,8 @@ function renderReview() {
     const errs = E.validate(r);
     if (errs.length) { note.textContent = errs[0]; note.className = "note bad"; return; }
     const keep = teach.files.filter((f) => teach.saveFile[f.name] === true);
-    const needed = (r.inputs || []).filter((i) => i.source === "control").map((i) => i.nameContains);
+    const needed = (r.inputs || []).filter((i) => i.source === "control").map((i) => i.nameContains)
+      .concat((r.outputs || []).filter((o) => o.format === "pdf" && o.template).map((o) => o.template));
     const lost = needed.filter((n) => !keep.some((f) => f.name.toLowerCase().includes(String(n).toLowerCase())));
     if (lost.length) { note.textContent = `This process reads ${lost.join(", ")} each time it runs, so that file has to be saved with it. Choose Yes above.`; note.className = "note bad"; return; }
     approve.disabled = update.disabled = true;
